@@ -1081,8 +1081,13 @@ pub async fn get_mmcs(config: &MMCSConfig, authorized: AuthorizedOperation, file
         }).collect();
 
         let targets = ford_containers.iter_mut().map(|c| {
-            let container = containers.get(c.1.container_index as usize).unwrap();
-            let chunk = &container.chunks[c.1.chunk_index as usize].encryption.as_ref().expect("Ford chunk has no ford meta?");
+            // a container can hold the ford records of several files; the one for this file's key is named 0x01 || sha1(key),
+            // which is not always the one `ford_reference` points at
+            let mut want = vec![0x01u8]; want.extend_from_slice(&sha1(&c.3));
+            let own = containers.iter().flat_map(|k| k.chunks.iter()).filter_map(|k| k.encryption.as_ref())
+                .find(|e| e.for_chunks.as_ref().map_or(false, |f| f.keys_container == want));
+            let referenced = containers.get(c.1.container_index as usize).and_then(|k| k.chunks.get(c.1.chunk_index as usize)).and_then(|k| k.encryption.as_ref());
+            let chunk = own.or(referenced).expect("Ford chunk has no ford meta?");
             
             ChunkedContainer::new(vec![
                 ChunkDesc {
@@ -1110,16 +1115,24 @@ pub async fn get_mmcs(config: &MMCSConfig, authorized: AuthorizedOperation, file
 
             let mut cipher = CmacSiv::<Aes256>::new_from_slice(&result).unwrap();
             // first byte is 4 if initial key is 256 bit, 3 otherwise
-            let data = cipher.decrypt::<&[&[u8]], &&[u8]>(&[&ford[1..17], &ford[..1]], &ford[17..]).unwrap();
+            let data = cipher.decrypt::<&[&[u8]], &&[u8]>(&[&ford[1..17], &ford[..1]], &ford[17..])
+                .map_err(|_| PushError::MMCSGetFailed(Some("ford key record failed to decrypt".to_string())))?;
             println!("{}", encode_hex(&data));
 
-            let chunks = FordChunk::decode(Cursor::new(&data))?;
-            let item = chunks.item.expect("Ford chunks missing?");
-            for (ford, reference) in item.chunks.into_iter().zip(references.iter()) {
+            // two layouts: one entry per chunk (field 1), or chunks of equal length grouped (field 2)
+            let per_chunk: Vec<(Vec<u8>, Vec<u8>)> = match FordChunk::decode(Cursor::new(&data))?.item {
+                Some(item) => item.chunks.into_iter().map(|c| (c.key, c.chunk_len)).collect(),
+                None => {
+                    let item = mmcsp::FordChunkV2::decode(Cursor::new(&data))?.item
+                        .ok_or_else(|| PushError::MMCSGetFailed(Some("ford record has no chunk list".to_string())))?;
+                    item.groups.into_iter().flat_map(|g| { let len = g.chunk_len; g.keys.into_iter().map(move |k| (k.key, len.clone())) }).collect()
+                }
+            };
+            for ((key, chunk_len), reference) in per_chunk.into_iter().zip(references.iter()) {
                 let container = containers.get(reference.container_index as usize).unwrap();
                 let chunk = &container.chunks[reference.chunk_index as usize];
 
-                ford_keymap.insert(chunk.meta.as_ref().unwrap().checksum.clone(), (ford.key, ford.chunk_len));
+                ford_keymap.insert(chunk.meta.as_ref().unwrap().checksum.clone(), (key, chunk_len));
             }
 
             let mut total_hasher = Sha1::new();
