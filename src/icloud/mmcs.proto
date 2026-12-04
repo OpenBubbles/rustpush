@@ -118,6 +118,25 @@ message FordChunk {
     FordItem item = 1;
 }
 
+// ford record layout for multi-chunk assets: chunks of equal length are grouped
+message FordKeyWrap {
+    bytes key = 1;
+}
+
+message FordGroup {
+    bytes chunk_len = 1;
+    repeated FordKeyWrap keys = 2;
+}
+
+message FordItemV2 {
+    bytes checksum = 1;
+    repeated FordGroup groups = 2;
+}
+
+message FordChunkV2 {
+    FordItemV2 item = 2;
+}
+
 message AuthorizeGetResponse {
     message F1 {
         message ChunkReferences {
