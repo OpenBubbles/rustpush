@@ -204,8 +204,8 @@ impl<T: AnisetteProvider> TokenProvider<T> {
     pub async fn get_mme_token(&self, token: &str) -> Result<String, PushError> {
         let mut state = self.state.lock().await;
         // refresh every week
-        if state.mme.is_none() || SystemTime::now().duration_since(state.refreshed).unwrap() 
-            > Duration::from_secs(60 * 60 * 24 * 7) {
+        if state.mme.is_none() || SystemTime::now().duration_since(state.refreshed)
+            .map_or(true, |elapsed| elapsed > Duration::from_secs(60 * 60 * 24 * 7)) {
             self.refresh_mme(&mut *state).await?;
         }
         state.mme.as_ref().expect("no MME?").tokens.get(token).ok_or(PushError::TokenMissing).cloned()

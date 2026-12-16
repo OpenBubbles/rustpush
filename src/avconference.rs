@@ -3707,7 +3707,7 @@ impl AudioSender {
                 .flatten()
                 .filter(|r| {
                     !u1_target.map(|i| i.presentation_for(r.present_time.load(Ordering::Relaxed)).elapsed().is_zero()).unwrap_or_default() && 
-                        duration_since_epoch().as_millis() as u64 - r.start_time.load(Ordering::Relaxed) > 150 &&
+                        (duration_since_epoch().as_millis() as u64).saturating_sub(r.start_time.load(Ordering::Relaxed)) > 150 &&
                         r.total.load(Ordering::Relaxed) != 0
                 })
                 .map(|i| {
@@ -3734,7 +3734,7 @@ impl AudioSender {
             stats.outgoing_send_time.store(current_send, Ordering::Relaxed);
 
             let queue_sent = stats.last_feedback_time.load(Ordering::Relaxed);
-            let queue_delay = duration_since_epoch().as_millis() as u64 - queue_sent;
+            let queue_delay = (duration_since_epoch().as_millis() as u64).saturating_sub(queue_sent);
             let queue_delay_1024 = if queue_sent == 0 {
                 0
             } else {
