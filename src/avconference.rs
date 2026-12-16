@@ -56,7 +56,7 @@ struct StreamModifyOption {
     next: bool,
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum AVSessionPayload {
     H265,
     H264,
@@ -64,6 +64,7 @@ enum AVSessionPayload {
     Aac,
     Aac48,
     Red,
+    Cn,
 }
 
 impl AVSessionPayload {
@@ -75,6 +76,7 @@ impl AVSessionPayload {
             101 => Self::Aac48,
             108 => Self::Evs,
             20 => Self::Red,
+            13 => Self::Cn,
             _unk => return None
         })
     }
@@ -96,7 +98,7 @@ impl AVSessionPayload {
     }
 
     fn is_audio(&self) -> bool {
-        matches!(self, Self::Aac | Self::Aac48 | Self::Evs | Self::Red)
+        matches!(self, Self::Aac | Self::Aac48 | Self::Evs | Self::Red | Self::Cn)
     }
 
 }
@@ -120,7 +122,7 @@ impl AVSessionCodec {
                 H264Packet::default(),
                 clock_rate,
             ).with_max_time_delay(Duration::from_millis(300))),
-            108 | 104 | 101 => Self::Audio(SampleBuilder::new(
+            108 | 104 | 101 | 13 => Self::Audio(SampleBuilder::new(
                 5,
                 AudioDepacketizer,
                 clock_rate,
@@ -974,6 +976,83 @@ struct RedRedundantHeader {
     block_len: u16,
 }
 
+fn unfold_red_packets(unmarshalled: &Packet, clock_rate: u32) -> Vec<Packet> {
+    let mut packets = vec![];
+    let mut segments: Vec<(Header, Option<usize>)> = vec![];
+    let mut bytes = &unmarshalled.payload[..];
+    loop {
+        if bytes.is_empty() {
+            return packets;
+        }
+        let is_redundant = bytes[0] & 0x80 != 0;
+        let mut header = unmarshalled.header.clone();
+
+        if is_redundant {
+            let Ok(((remaining, _), redundant)) = RedRedundantHeader::from_bytes((bytes, 0)) else {
+                return packets;
+            };
+            bytes = remaining;
+
+            header.timestamp = header.timestamp.wrapping_sub(redundant.timestamp_offset as u32);
+            header.payload_type = redundant.header.payload_type;
+
+            segments.push((header, Some(redundant.block_len as usize)));
+        } else {
+            let Ok(((remaining, _), redundant)) = RedHeader::from_bytes((bytes, 0)) else {
+                return packets;
+            };
+            header.payload_type = redundant.payload_type;
+            bytes = remaining;
+            segments.push((header, None));
+            break;
+        }
+    }
+
+    for (mut header, block_len) in segments {
+        let is_redundant = block_len.is_some();
+        let len = block_len.unwrap_or(bytes.len());
+        if len > bytes.len() {
+            break;
+        }
+        let block = &bytes[..len];
+        bytes = &bytes[len..];
+
+        if header.payload_type == 13 {
+            // Comfort Noise isn't length-prefixed EVS/AAC audio and is sent at DTX
+            // cadence (~160ms), so redundant CN blocks must not be parsed with AudioParser
+            // or assigned synthetic 20ms sequence deltas. Keep primary CN blocks as empty
+            // sequence-number placeholders.
+            if is_redundant {
+                continue;
+            }
+            packets.push(Packet {
+                header,
+                payload: Default::default(),
+            });
+            continue;
+        }
+
+        if is_redundant && header.timestamp != unmarshalled.header.timestamp {
+            let packets_per_second = if header.payload_type == 101 { 100 /* 10ms packet */ } else { 50 /* 20ms packet */ };
+            let ticks_per_packet = clock_rate / packets_per_second;
+            let packet_time_len = AudioParser(block).count() as u32 * ticks_per_packet;
+            if packet_time_len == 0 {
+                continue;
+            }
+            let timestamp_delta = unmarshalled.header.timestamp.wrapping_sub(header.timestamp);
+            let seq_delta = ((timestamp_delta + (packet_time_len / 2)) / packet_time_len).max(1) as u16;
+            header.sequence_number = header.sequence_number.wrapping_sub(seq_delta);
+        }
+
+        packets.push(Packet {
+            header,
+            payload: block.to_vec().into(),
+        });
+    }
+
+    packets
+}
+
 #[derive(DekuRead, DekuWrite, Clone, Debug)]
 #[deku(endian = "big")]
 struct EncryptedAvcBlobHeader {
@@ -1382,7 +1461,7 @@ impl RecvStatTracker {
                     // info!("Control data {data:?}");
                     Some(data)
                 },
-                AVSessionPayload::Aac | AVSessionPayload::Aac48 | AVSessionPayload::Evs | AVSessionPayload::Red => {
+                AVSessionPayload::Aac | AVSessionPayload::Aac48 | AVSessionPayload::Evs | AVSessionPayload::Red | AVSessionPayload::Cn => {
                     let data = FTAudioControlData::from_ext(header.extension_profile, header.extensions[0].payload.to_vec());
                     // info!("Audio data {data:?}");
                     if let Some(time) = data.current_send_timestamp {
@@ -1767,50 +1846,7 @@ impl IncomingFrameHandler {
                     let mut packets = vec![];
                     
                     if payload == AVSessionPayload::Red {
-                        let mut segments = vec![];
-                        let mut bytes = &unmarshalled.payload[..];
-                        loop {
-                            let is_redundant = bytes[0] & 0x80 != 0;
-                            let mut header = unmarshalled.header.clone();
-
-                            if is_redundant {
-                                let ((remaining, _), redundant) = RedRedundantHeader::from_bytes((bytes, 0)).unwrap();
-                                bytes = remaining;
-
-                                header.timestamp = header.timestamp.wrapping_sub(redundant.timestamp_offset as u32);
-                                header.payload_type = redundant.header.payload_type;
-                                
-                                segments.push((header, redundant.block_len as usize));
-                            } else {
-                                let ((remaining, _), redundant) = RedHeader::from_bytes((bytes, 0)).unwrap();
-                                header.payload_type = redundant.payload_type;
-                                bytes = remaining;
-                                segments.push((header, 0));
-                                break;
-                            }
-                        }
-                        
-                        for (mut header, mut len) in segments {
-                            if len == 0 {
-                                len = bytes.len();
-                            }
-                            if header.timestamp != unmarshalled.header.timestamp {
-                                let packets_per_second = if header.payload_type == 101 { 100 /* 10ms packet */ } else { 50 /* 20ms packet */ };
-                                let ticks_per_packet = ssrc.id.clock_rate() / packets_per_second;
-                                let packet_time_len = AudioParser(&bytes[..len]).count() as u32 * ticks_per_packet;
-                                let timestamp_delta = unmarshalled.header.timestamp.wrapping_sub(header.timestamp);
-                                let seq_delta = ((timestamp_delta + (packet_time_len / 2)) / packet_time_len).max(1) as u16;
-                                header.sequence_number = header.sequence_number.wrapping_sub(seq_delta);
-                            }
-
-                            // info!("Header RED {:?} {}", header, encode_hex(&bytes[..len]));
-                            packets.push(Packet {
-                                header,
-                                payload: bytes[..len].to_vec().into(),
-                            });
-                            
-                            bytes = &bytes[len..];
-                        }
+                        packets.extend(unfold_red_packets(&unmarshalled, ssrc.id.clock_rate()));
                     } else if let Some(fec) = video_meta.as_ref().and_then(|v| v.fec_header.as_ref()) {
                         let group = ssrc.fec_data.entry(header.timestamp).or_default()
                             .entry(fec.group_id).or_insert_with(|| {
@@ -1843,19 +1879,30 @@ impl IncomingFrameHandler {
                         packets.push(unmarshalled);
                     }
 
-                    for unmarshalled in packets {
+                    for mut unmarshalled in packets {
                         let payload_type = unmarshalled.header.payload_type;
-                        let Some(channel_type) = ChannelType::from_payload(payload_type) else {
-                            // can still happen because RED can unfold new payload types (13; Comfort Noise)
-                            warn!("No payload entry for {}", payload_type);
-                            continue
+                        let channel_type = if payload_type == 13 {
+                            // Comfort Noise (RFC 3389): push an empty placeholder into the active
+                            // audio zipper so SampleBuilder advances across DTX pauses without
+                            // counting CN sequence numbers as lost audio packets.
+                            let Some(codec) = ssrc.codec.as_ref().filter(|i| matches!(i.payload_type, ChannelType::Evs | ChannelType::Aac | ChannelType::Aac48)) else {
+                                continue
+                            };
+                            unmarshalled.payload = Default::default();
+                            codec.payload_type
+                        } else {
+                            let Some(channel_type) = ChannelType::from_payload(payload_type) else {
+                                warn!("No payload entry for {}", payload_type);
+                                continue
+                            };
+                            if !ssrc.codec.as_ref().is_some_and(|i| i.payload_type == channel_type) {
+                                ssrc.codec = Some(FTQualityZipper {
+                                    payload_type: channel_type,
+                                    ..Default::default()
+                                });
+                            }
+                            channel_type
                         };
-                        if !ssrc.codec.as_ref().is_some_and(|i| i.payload_type == channel_type) {
-                            ssrc.codec = Some(FTQualityZipper {
-                                payload_type: channel_type,
-                                ..Default::default()
-                            });
-                        }
                         let Some(codec) = ssrc.codec.as_mut() else {
                             warn!("No payload entry for {}", unmarshalled.header.payload_type);
                             continue
@@ -1873,7 +1920,9 @@ impl IncomingFrameHandler {
                             let mut data = &sample.data[..];
                             // info!("Got sample {}", encode_hex(&data));
                             if data.is_empty() {
-                                warn!("Got empty sample!");
+                                if !matches!(channel_type, ChannelType::Evs | ChannelType::Aac | ChannelType::Aac48) {
+                                    warn!("Got empty sample!");
+                                }
                                 continue;
                             }
                             if let Some((remaining, config)) = DecoderConfiguration::parse(data, channel_type) {
@@ -6532,5 +6581,132 @@ impl ControlKeySet {
         data.extend_from_slice(&signature[..10]);
 
         data
+    }
+}
+
+#[cfg(test)]
+mod comfort_noise_tests {
+    use super::*;
+
+    fn audio_packet(seq: u16, ts: u32, pt: u8, payload: Vec<u8>) -> Packet {
+        Packet {
+            header: Header {
+                version: 2,
+                payload_type: pt,
+                sequence_number: seq,
+                timestamp: ts,
+                ssrc: 0x1234_5678,
+                ..Default::default()
+            },
+            payload: payload.into(),
+        }
+    }
+
+    #[test]
+    fn av_session_payload_recognizes_comfort_noise_as_audio() {
+        let payload = AVSessionPayload::from_id(13);
+        assert_eq!(payload, Some(AVSessionPayload::Cn));
+        assert!(payload.unwrap().is_audio());
+        assert_eq!(payload.unwrap().tag_len(), 4);
+    }
+
+    #[test]
+    fn unfold_red_skips_redundant_cn_and_keeps_primary_evs() {
+        let cn_bytes = decode_hex("2608122839475667758492a3b3c5d3e1ef").unwrap();
+        let evs_bytes = vec![0x03, 0xaa, 0xbb, 0xcc];
+
+        let red_hdr = RedRedundantHeader {
+            header: RedHeader { follow: true, payload_type: 13 },
+            timestamp_offset: 3840,
+            block_len: cn_bytes.len() as u16,
+        };
+        let pri_hdr = RedHeader { follow: false, payload_type: 108 };
+
+        let mut payload = red_hdr.to_bytes().unwrap();
+        payload.extend_from_slice(&pri_hdr.to_bytes().unwrap());
+        payload.extend_from_slice(&cn_bytes);
+        payload.extend_from_slice(&evs_bytes);
+
+        let pkt = audio_packet(11693, 240_000, 20, payload);
+        let unfolded = unfold_red_packets(&pkt, 24_000);
+
+        assert_eq!(unfolded.len(), 1);
+        assert_eq!(unfolded[0].header.payload_type, 108);
+        assert_eq!(unfolded[0].header.sequence_number, 11693);
+        assert_eq!(unfolded[0].header.timestamp, 240_000);
+        assert_eq!(&unfolded[0].payload[..], &evs_bytes[..]);
+    }
+
+    #[test]
+    fn unfold_red_keeps_primary_cn_placeholder_and_redundant_evs() {
+        let evs_bytes = vec![0x03, 0x11, 0x22, 0x33];
+        let cn_bytes = vec![0x40, 0x01, 0x02];
+
+        let red_hdr = RedRedundantHeader {
+            header: RedHeader { follow: true, payload_type: 108 },
+            timestamp_offset: 480,
+            block_len: evs_bytes.len() as u16,
+        };
+        let pri_hdr = RedHeader { follow: false, payload_type: 13 };
+
+        let mut payload = red_hdr.to_bytes().unwrap();
+        payload.extend_from_slice(&pri_hdr.to_bytes().unwrap());
+        payload.extend_from_slice(&evs_bytes);
+        payload.extend_from_slice(&cn_bytes);
+
+        let pkt = audio_packet(11682, 200_480, 20, payload);
+        let unfolded = unfold_red_packets(&pkt, 24_000);
+
+        assert_eq!(unfolded.len(), 2);
+        assert_eq!(unfolded[0].header.payload_type, 108);
+        assert_eq!(unfolded[0].header.sequence_number, 11681);
+        assert_eq!(&unfolded[0].payload[..], &evs_bytes[..]);
+        assert_eq!(unfolded[1].header.payload_type, 13);
+        assert_eq!(unfolded[1].header.sequence_number, 11682);
+        assert!(unfolded[1].payload.is_empty());
+    }
+
+    #[test]
+    fn quality_zipper_advances_across_comfort_noise_without_false_loss() {
+        let mut zipper = FTQualityZipper {
+            payload_type: ChannelType::Evs,
+            ..Default::default()
+        };
+
+        // Speech packets 11680..=11681
+        zipper.push(audio_packet(11680, 100_000, 108, vec![0x02, 0x01, 0x02]), 24_000);
+        zipper.push(audio_packet(11681, 100_480, 108, vec![0x02, 0x03, 0x04]), 24_000);
+        let (s0, d0) = zipper.pop().expect("first speech sample");
+        assert_eq!(d0, 0);
+        assert_eq!(&s0.data[..], &[0x02, 0x01, 0x02]);
+
+        // 11 Comfort Noise packets (11682..=11692) every 160ms (3840 ticks @ 24kHz)
+        let mut ts = 100_960;
+        let mut flushed_11681 = false;
+        for seq in 11682..=11692 {
+            zipper.push(audio_packet(seq, ts, 13, vec![]), 24_000);
+            while let Some((sample, dropped)) = zipper.pop() {
+                assert_eq!(dropped, 0, "unexpected false loss at seq {seq}");
+                if !sample.data.is_empty() {
+                    assert_eq!(&sample.data[..], &[0x02, 0x03, 0x04]);
+                    flushed_11681 = true;
+                }
+            }
+            ts += 3840;
+        }
+        assert!(flushed_11681, "CN packet should flush buffered speech immediately");
+
+        // Speech resumes at 11693..=11694
+        zipper.push(audio_packet(11693, ts, 108, vec![0x02, 0x05, 0x06]), 24_000);
+        zipper.push(audio_packet(11694, ts + 480, 108, vec![0x02, 0x07, 0x08]), 24_000);
+
+        let mut speech_after_pause = vec![];
+        while let Some((sample, dropped)) = zipper.pop() {
+            assert_eq!(dropped, 0, "speech resumption must report zero dropped packets");
+            if !sample.data.is_empty() {
+                speech_after_pause.push(sample.data.to_vec());
+            }
+        }
+        assert_eq!(speech_after_pause, vec![vec![0x02, 0x05, 0x06]]);
     }
 }
