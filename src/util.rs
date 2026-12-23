@@ -7,7 +7,7 @@ use std::ops::{Deref, DerefMut, Range};
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use backon::{BackoffBuilder, ExponentialBuilder, Retryable};
 use base64::engine::general_purpose;
@@ -935,7 +935,7 @@ const MAX_RESOURCE_WAIT: Duration = Duration::from_secs(30);
 pub struct ResourceManager<T: Resource> {
     name: &'static str,
     pub resource: Arc<T>,
-    refreshed_at: Mutex<Option<Instant>>,
+    refreshed_at: Mutex<SystemTime>,
     request_retries: broadcast::Sender<Result<(), ResourceFailure>>,
     retry_signal: mpsc::Sender<()>,
     retry_now_signal: mpsc::Sender<()>,
@@ -992,7 +992,7 @@ impl<T: Resource + 'static> ResourceManager<T> {
         let manager = Arc::new(ResourceManager {
             name,
             resource,
-            refreshed_at: Mutex::new(None),
+            refreshed_at: Mutex::new(SystemTime::UNIX_EPOCH),
             request_retries: retry_send.clone(),
             retry_signal: sig_send,
             retry_now_signal: retry_now_send,
@@ -1078,7 +1078,7 @@ impl<T: Resource + 'static> ResourceManager<T> {
                 current_resource = result.unwrap();
                 debug!("Resource {}: refreshed", resource_name);
                 if let Some(upgraded) = loop_manager.upgrade() {
-                    *upgraded.refreshed_at.lock().await = Some(Instant::now());
+                    *upgraded.refreshed_at.lock().await = SystemTime::now();
                 } else {
                     warn!("Broke on an edge??");
                     break; // we're dead too.
@@ -1134,7 +1134,8 @@ impl<T: Resource + 'static> ResourceManager<T> {
             // this is a permanent failure
             return Err(ResourceFailure { retry_wait: None, error: error.clone() }.into())
         }
-        if self.refreshed_at.lock().await.is_some_and(|t| t.elapsed() < MAX_RESOURCE_REGEN) {
+        // fails if the clock went backwards since then; just refresh
+        if self.refreshed_at.lock().await.elapsed().is_ok_and(|elapsed| elapsed < MAX_RESOURCE_REGEN) {
             return Ok(())
         }
         let mut subscribe = self.request_retries.subscribe();
