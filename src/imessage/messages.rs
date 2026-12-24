@@ -1422,6 +1422,14 @@ fn normalize_sms_handle(handle: &str) -> String {
     }
 }
 
+// our number that a forwarded text came in on; that of the phone that forwarded it, if the text doesn't say
+fn sms_using_number(recieved_number: &Option<String>, forwarder: &str) -> String {
+    match recieved_number {
+        Some(number) if !number.is_empty() => normalize_sms_handle(number),
+        _ => forwarder.to_string(),
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Attachment {
@@ -2342,7 +2350,7 @@ impl MessageInst {
                                 sender: from_handle.replace("tel:", ""),
                                 fco: 1,
                                 recieved_date: (UNIX_EPOCH + Duration::from_millis(self.sent_timestamp)).into(),
-                                recieved_number: using_number.replace("tel:", ""),
+                                recieved_number: Some(using_number.replace("tel:", "")),
                                 format,
                                 mime_type: None,
                                 constant_uuid: Uuid::new_v4().to_string().to_uppercase(),
@@ -2788,6 +2796,7 @@ impl MessageInst {
             let system_recv: SystemTime = loaded.recieved_date.clone().into();
             let parts = MessageParts::parse_sms(&loaded);
             let normalized_sender = normalize_sms_handle(&loaded.sender);
+            let using_number = sms_using_number(&loaded.recieved_number, wrapper.sender.as_ref().ok_or(PushError::BadMsg)?);
             let mut msg = wrapper.to_message(
                 Some(ConversationData {
                     participants: if loaded.participants.len() > 0 {
@@ -2798,7 +2807,7 @@ impl MessageInst {
                         }
                         participants
                     } else {
-                        vec![normalized_sender.clone(), normalize_sms_handle(&loaded.recieved_number)]
+                        vec![normalized_sender.clone(), using_number.clone()]
                     },
                     cv_name: None, // ha sms sux, can't believe these losers don't have an iPhone
                     sender_guid: None,
@@ -2811,7 +2820,7 @@ impl MessageInst {
                     reply_part: None, // losers
                     service: MessageType::SMS { // shame
                         is_phone: false, // if we are recieving a incoming message (over apns), we must not be the phone
-                        using_number: normalize_sms_handle(&loaded.recieved_number),
+                        using_number,
                         from_handle: Some(normalized_sender),
                     },
                     subject: None,
@@ -3001,6 +3010,14 @@ mod sms_incoming_tests {
         let raw: RawSmsIncomingMessage = plist::from_value(&Value::Dictionary(minimal)).unwrap();
         assert_eq!(raw.sender, "Google");
         assert_eq!(MessageParts::parse_sms(&raw).raw_text(), TEXT);
+    }
+
+    #[test]
+    fn missing_recieved_number_is_the_forwarding_phone() {
+        let phone = "tel:+15555550142";
+        assert_eq!(sms_using_number(&Some("+15555550187".to_string()), phone), "tel:+15555550187");
+        assert_eq!(sms_using_number(&None, phone), phone);
+        assert_eq!(sms_using_number(&Some("".to_string()), phone), phone);
     }
 
     #[test]

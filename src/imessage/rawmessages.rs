@@ -318,8 +318,8 @@ struct RawSmsIncomingMessage {
     sender: String,
     #[serde(default)]
     fco: u32, // always seems to be 1
-    #[serde(rename = "co", default)]
-    recieved_number: String, // number that recieved the message
+    #[serde(rename = "co")]
+    recieved_number: Option<String>, // number that recieved the message
     #[serde(rename = "w")]
     recieved_date: plist::Date,
     #[serde(rename = "fh", default)]
