@@ -461,7 +461,7 @@ where
 
 pub fn date_to_ms(date: Date) -> u64 {
     let time: SystemTime = date.into();
-    time.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64
+    time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 pub fn ms_to_date(ms: u64) -> Date {
@@ -483,7 +483,7 @@ where
     let s: Option<Date> = Deserialize::deserialize(d)?;
     Ok(s.map(|s| {
         let time: SystemTime = s.into();
-        time.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64
+        time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
     }))
 }
 
@@ -595,7 +595,7 @@ pub fn deflate(bytes: &[u8]) -> Result<Vec<u8>, std::io::Error> {
 pub fn duration_since_epoch() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("Time went backwards")
+        .unwrap_or(Duration::ZERO)
 }
 
 pub fn decode_hex(s: &str) -> Result<Vec<u8>, ParseIntError> {
@@ -1134,8 +1134,8 @@ impl<T: Resource + 'static> ResourceManager<T> {
             // this is a permanent failure
             return Err(ResourceFailure { retry_wait: None, error: error.clone() }.into())
         }
-        let elapsed = self.refreshed_at.lock().await.elapsed().unwrap();
-        if elapsed < MAX_RESOURCE_REGEN {
+        // fails if the clock went backwards since then; just refresh
+        if self.refreshed_at.lock().await.elapsed().is_ok_and(|elapsed| elapsed < MAX_RESOURCE_REGEN) {
             return Ok(())
         }
         let mut subscribe = self.request_retries.subscribe();

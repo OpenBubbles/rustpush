@@ -389,7 +389,7 @@ pub struct PasswordManagerTotp {
 
 impl PasswordManagerTotp {
     pub fn generate_otp(&self) -> Result<(u32, u64), PushError> {
-        let time_ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64 - self.initial_date;
+        let time_ms = (duration_since_epoch().as_millis() as u64).saturating_sub(self.initial_date);
         let counter = time_ms / 1000 / self.period as u64;
 
         let sig_hmac = PKey::hmac(&self.secret)?;

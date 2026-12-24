@@ -45,9 +45,10 @@ struct CachedKeys {
 
 impl CachedKeys {
     fn get_stale_time(&self) -> Duration {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH + Duration::from_millis(self.at_ms))
-            .expect("Time went backwards")
+        UNIX_EPOCH
+            .checked_add(Duration::from_millis(self.at_ms))
+            .and_then(|at| SystemTime::now().duration_since(at).ok())
+            .unwrap_or(Duration::MAX)
     }
 
     fn is_valid(&self) -> bool {
@@ -1289,6 +1290,16 @@ mod tests {
         }
     }
 
+    fn empty_cached_keys(at_ms: u64) -> CachedKeys {
+        CachedKeys {
+            keys: IDSLookupUser {
+                identities: vec![],
+                sender_correlation_identifier: None,
+            },
+            at_ms,
+        }
+    }
+
     #[test]
     fn resolve_real_handle_follows_pseudonym() {
         let mut service = HashMap::new();
@@ -1309,5 +1320,32 @@ mod tests {
             IdentityResource::resolve_real_handle(&cache, "com.apple.madrid", "tel:+15555550100"),
             "tel:+15555550100"
         );
+    }
+
+    #[test]
+    fn cached_keys_backward_clock_forces_refresh_without_panic() {
+        let future_ms = duration_since_epoch().as_millis() as u64 + 60_000;
+        let cached = empty_cached_keys(future_ms);
+        assert_eq!(cached.get_stale_time(), Duration::MAX);
+        assert!(!cached.is_valid());
+        assert!(cached.is_dirty(false));
+        assert!(cached.is_dirty(true));
+    }
+
+    #[test]
+    fn cached_keys_overflow_timestamp_does_not_panic() {
+        let cached = empty_cached_keys(u64::MAX);
+        assert_eq!(cached.get_stale_time(), Duration::MAX);
+        assert!(!cached.is_valid());
+        assert!(cached.is_dirty(false));
+    }
+
+    #[test]
+    fn cached_keys_recent_timestamp_is_valid_and_clean() {
+        let recent_ms = duration_since_epoch().as_millis() as u64;
+        let cached = empty_cached_keys(recent_ms);
+        assert!(cached.is_valid());
+        assert!(!cached.is_dirty(false));
+        assert!(!cached.is_dirty(true));
     }
 }

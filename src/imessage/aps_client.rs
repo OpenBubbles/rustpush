@@ -300,8 +300,12 @@ impl IMClient {
             return Ok(None);
         }
 
-        match MessageInst::from_raw(payload.message_unenc.take().unwrap().plist()?, &payload, &self.conn).await {
+        let value: Value = payload.message_unenc.take().unwrap().plist()?;
+        // only what its fields are called, to say if it can't be read
+        let fields: Vec<String> = value.as_dictionary().map(|d| d.keys().cloned().collect()).unwrap_or_default();
+        match MessageInst::from_raw(value, &payload, &self.conn).await {
             Err(PushError::BadMsg) => {
+                warn!("Couldn't read message with command {command}, dropping it! It has {fields:?}");
                 if let Some(context) = payload.certified_context() {
                     // we weren't delivered, but we got this
                     self.identity.certify_delivery("com.apple.madrid", &context, false).await?;
