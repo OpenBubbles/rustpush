@@ -64,6 +64,7 @@ enum AVSessionPayload {
     Aac,
     Aac48,
     Red,
+    Cn, // Comfort Noise
 }
 
 impl AVSessionPayload {
@@ -75,6 +76,7 @@ impl AVSessionPayload {
             101 => Self::Aac48,
             108 => Self::Evs,
             20 => Self::Red,
+            13 => Self::Cn,
             _unk => return None
         })
     }
@@ -96,7 +98,7 @@ impl AVSessionPayload {
     }
 
     fn is_audio(&self) -> bool {
-        matches!(self, Self::Aac | Self::Aac48 | Self::Evs | Self::Red)
+        matches!(self, Self::Aac | Self::Aac48 | Self::Evs | Self::Red | Self::Cn)
     }
 
 }
@@ -120,7 +122,7 @@ impl AVSessionCodec {
                 H264Packet::default(),
                 clock_rate,
             ).with_max_time_delay(Duration::from_millis(300))),
-            108 | 104 | 101 => Self::Audio(SampleBuilder::new(
+            108 | 104 | 101 | 13 => Self::Audio(SampleBuilder::new(
                 5,
                 AudioDepacketizer,
                 clock_rate,
@@ -1382,7 +1384,7 @@ impl RecvStatTracker {
                     // info!("Control data {data:?}");
                     Some(data)
                 },
-                AVSessionPayload::Aac | AVSessionPayload::Aac48 | AVSessionPayload::Evs | AVSessionPayload::Red => {
+                AVSessionPayload::Aac | AVSessionPayload::Aac48 | AVSessionPayload::Evs | AVSessionPayload::Red | AVSessionPayload::Cn => {
                     let data = FTAudioControlData::from_ext(header.extension_profile, header.extensions[0].payload.to_vec());
                     // info!("Audio data {data:?}");
                     if let Some(time) = data.current_send_timestamp {
@@ -1794,6 +1796,11 @@ impl IncomingFrameHandler {
                             if len == 0 {
                                 len = bytes.len();
                             }
+                            if header.payload_type == 13 && header.timestamp != unmarshalled.header.timestamp {
+                                // redundant Comfort Noise isn't framed like EVS/AAC, so AudioParser can't derive its sequence number
+                                bytes = &bytes[len..];
+                                continue;
+                            }
                             if header.timestamp != unmarshalled.header.timestamp {
                                 let packets_per_second = if header.payload_type == 101 { 100 /* 10ms packet */ } else { 50 /* 20ms packet */ };
                                 let ticks_per_packet = ssrc.id.clock_rate() / packets_per_second;
@@ -1843,10 +1850,18 @@ impl IncomingFrameHandler {
                         packets.push(unmarshalled);
                     }
 
-                    for unmarshalled in packets {
+                    for mut unmarshalled in packets {
                         let payload_type = unmarshalled.header.payload_type;
-                        let Some(channel_type) = ChannelType::from_payload(payload_type) else {
-                            // can still happen because RED can unfold new payload types (13; Comfort Noise)
+                        let channel_type = if payload_type == 13 {
+                            // Comfort Noise uses up a sequence number, so pass an empty packet to the
+                            // active codec. Otherwise SampleBuilder counts every one as a lost packet.
+                            unmarshalled.payload = Default::default();
+                            ssrc.codec.as_ref().map(|i| i.payload_type)
+                        } else {
+                            ChannelType::from_payload(payload_type)
+                        };
+                        let Some(channel_type) = channel_type else {
+                            // Comfort Noise before any audio, or RED unfolded a new payload type
                             warn!("No payload entry for {}", payload_type);
                             continue
                         };
@@ -1873,7 +1888,10 @@ impl IncomingFrameHandler {
                             let mut data = &sample.data[..];
                             // info!("Got sample {}", encode_hex(&data));
                             if data.is_empty() {
-                                warn!("Got empty sample!");
+                                // expected for audio, see Comfort Noise above
+                                if !audio {
+                                    warn!("Got empty sample!");
+                                }
                                 continue;
                             }
                             if let Some((remaining, config)) = DecoderConfiguration::parse(data, channel_type) {
@@ -6532,5 +6550,154 @@ impl ControlKeySet {
         data.extend_from_slice(&signature[..10]);
 
         data
+    }
+}
+
+#[cfg(test)]
+mod comfort_noise_tests {
+    use super::*;
+
+    const SSRC: u32 = 0x1234_5678;
+    const EVS: [u8; 4] = [0x03, 0xaa, 0xbb, 0xcc];
+
+    struct Received {
+        samples: Vec<(u32 /* timestamp */, u16 /* prev_dropped */)>,
+        nacks: Vec<NackPair>,
+        burst_loss: u8,
+    }
+
+    // Encrypts the packets like a sender would and runs them through the whole receive path.
+    fn receive(packets: Vec<(u16, u32, u8, Vec<u8>)>) -> Received {
+        let mkm = QuickRelayMkmMaterial {
+            participant_id: 1,
+            rtmpwm: 0,
+            mki: [&[0x00, 0x10][..], &[0; 14]].concat(),
+            mkm: vec![1; 32],
+            mks: vec![2; 32],
+            mkgc: 0,
+            smkil: 2,
+        };
+        let key = mkm.get_key(SSRC);
+        let cipher = new_cipher(&key[..16], &key[16..], ProtectionProfile::Aes128CmHmacSha2mki_32).unwrap();
+        let mut sender = Context::new_with_cipher(cipher, None, None);
+
+        let (handler, mut control) = IncomingFrameHandler::new();
+        let stats = handler.stats.clone();
+        let samples = Arc::new(std::sync::Mutex::new(vec![]));
+        let samples_ref = samples.clone();
+        handler.configure_handler(Box::new(move |message| {
+            let ChannelFrame::Sample(data) = message.frame else { return };
+            assert_eq!(data, EVS);
+            samples_ref.lock().unwrap().push((message.timestamp, message.prev_dropped));
+        }));
+        handler.handle_keys(HashMap::from([(SSRC, AVSessionSSRC {
+            id: StreamId { participant: 1, stream_index: 2 },
+            features: HashMap::new(),
+            group_features: HashMap::new(),
+            mkms: vec![mkm],
+            group_ssrcs: vec![],
+            srtp_contexts: HashMap::new(),
+            codec: None,
+            fec_data: BTreeMap::new(),
+            participant_active: true,
+        })]), true);
+
+        let mut current_idx = 0;
+        for (sequence_number, timestamp, payload_type, payload) in packets {
+            let packet = Packet {
+                header: Header { version: 2, payload_type, sequence_number, timestamp, ssrc: SSRC, ..Default::default() },
+                payload: payload.into(),
+            };
+            let data = sender.encrypt_rtp(&packet.marshal().unwrap()).unwrap().to_vec();
+            current_idx += data.len();
+            handler.handle_packet(GlobalPacket {
+                original: None,
+                participant: Some(1),
+                link: LinkType::Relay,
+                time_parsed: Instant::now(),
+                packet_id: 0,
+                packet_size: data.len(),
+                probe_id: None,
+                current_idx,
+                data,
+            });
+        }
+
+        // the media threads exit once the handler is gone, which closes the control channel
+        drop(handler);
+        let mut nacks = vec![];
+        while let Some(message) = control.blocking_recv() {
+            if let AVInternalMessage::RtcpOutgoing(_, data) = message {
+                nacks.extend(TransportLayerNack::unmarshal(&mut &data[..]).unwrap().nacks);
+            }
+        }
+        let samples = samples.lock().unwrap().clone();
+        Received { samples, nacks, burst_loss: stats.audio_burst_loss.load(Ordering::Relaxed) }
+    }
+
+    // 10 speech packets, 11 Comfort Noise packets, 10 speech packets
+    fn call_with_pause() -> Vec<(u16, u32, u8, Vec<u8>)> {
+        let mut timestamp = 100_000;
+        (11640..11671).map(|seq| {
+            let is_cn = (11650..11661).contains(&seq);
+            let packet = (seq, timestamp, if is_cn { 13 } else { 108 }, if is_cn {
+                decode_hex("2608122839475667758492a3b3c5d3e1ef").unwrap()
+            } else {
+                EVS.to_vec()
+            });
+            timestamp += if is_cn { 3840 /* 160ms */ } else { 480 /* 20ms */ };
+            packet
+        }).collect()
+    }
+
+    // The last packet stays buffered until another one arrives.
+    fn speech(packets: &[(u16, u32, u8, Vec<u8>)]) -> Vec<(u32, u16)> {
+        packets[..packets.len() - 1].iter().filter(|p| p.2 == 108).map(|p| (p.1, 0)).collect()
+    }
+
+    #[test]
+    fn pause_is_not_reported_as_loss() {
+        let packets = call_with_pause();
+        let expected = speech(&packets);
+        let received = receive(packets);
+        assert_eq!(received.samples, expected);
+        assert!(received.nacks.is_empty());
+        assert_eq!(received.burst_loss, 0);
+    }
+
+    #[test]
+    fn pause_in_red_is_not_reported_as_loss() {
+        let packets = call_with_pause();
+        let expected = speech(&packets);
+        // every packet also carries the one before it
+        let mut red = vec![packets[0].clone()];
+        for pair in packets.windows(2) {
+            let (previous, (seq, timestamp, payload_type, payload)) = (&pair[0], &pair[1]);
+            red.push((*seq, *timestamp, 20, [
+                RedRedundantHeader {
+                    header: RedHeader { follow: true, payload_type: previous.2 },
+                    timestamp_offset: (timestamp - previous.1) as u16,
+                    block_len: previous.3.len() as u16,
+                }.to_bytes().unwrap(),
+                RedHeader { follow: false, payload_type: *payload_type }.to_bytes().unwrap(),
+                previous.3.clone(),
+                payload.clone(),
+            ].concat()));
+        }
+        let received = receive(red);
+        assert_eq!(received.samples, expected);
+        assert!(received.nacks.is_empty());
+        assert_eq!(received.burst_loss, 0);
+    }
+
+    #[test]
+    fn packet_lost_during_pause_is_still_reported() {
+        let mut packets = call_with_pause();
+        let expected = speech(&packets);
+        let lost = packets.remove(15);
+        let received = receive(packets);
+        assert_eq!(received.samples, expected);
+        assert_eq!(received.nacks, vec![NackPair { packet_id: lost.0, lost_packets: 0 }]);
+        assert_eq!(received.burst_loss, 1);
     }
 }
