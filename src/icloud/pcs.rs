@@ -498,7 +498,7 @@ impl PCSKey {
 
         let mut text = ciphertext[header_len + 12 + tag_len..].to_vec();
 
-        gcm.decrypt_in_place_detached(Nonce::from_slice(iv), &[firstaad, aad].concat(), &mut text, Tag::from_slice(tag)).expect("GCM error?");
+        gcm.decrypt_in_place_detached(Nonce::from_slice(iv), &[firstaad, aad].concat(), &mut text, Tag::from_slice(tag)).map_err(|_| PushError::AESGCMError)?;
         Ok(text)
     }
 
@@ -535,18 +535,44 @@ pub struct PCSEncryptor {
     pub keys: Vec<PCSKey>,
     pub record_id: RecordIdentifier,
 }
+
+impl PCSEncryptor {
+    /// Like [`CloudKitEncryptor::decrypt_data`], for data that may be damaged or meant for another key.
+    pub fn try_decrypt_data(&self, dec: &[u8], field_name: &str) -> Result<Vec<u8>, PushError> {
+        // version, key id, length of the rest of the key id, rest of the key id, iv, tag
+        if dec.len() < 4 || dec[0] != 3 || dec.len() < 4 + dec[3] as usize + 12 + 12 {
+            return Err(PushError::AESGCMError)
+        }
+        let (required_key, _) = get_ciphertext_key(dec);
+        let mut result = Err(PushError::PCSRecordKeyMissing);
+        for key in &self.keys {
+            if !key.key_id()?.starts_with(&required_key) { continue }
+            // only a few bytes of the key id are given, so another key may match too
+            match key.decrypt(dec, self.tag(field_name).as_bytes()) {
+                Err(PushError::AESGCMError) => result = Err(PushError::AESGCMError),
+                decrypted => return decrypted,
+            }
+        }
+        result
+    }
+
+    fn tag(&self, field_name: &str) -> String {
+        format!("{}-{}-{}", self.record_id.zone_identifier.as_ref().unwrap().value.as_ref().unwrap().name(), self.record_id.value.as_ref().unwrap().name(), field_name)
+    }
+}
+
 impl CloudKitEncryptor for PCSEncryptor {
     fn decrypt_data(&self, dec: &[u8], field_name: &str) -> Vec<u8> {
         let (required_key, _) = get_ciphertext_key(dec);
 
-        let tag = format!("{}-{}-{}", self.record_id.zone_identifier.as_ref().unwrap().value.as_ref().unwrap().name(), self.record_id.value.as_ref().unwrap().name(), field_name);
+        let tag = self.tag(field_name);
 
         let key = self.keys.iter().find(|k| &k.key_id().unwrap()[..required_key.len()] == &required_key[..]).expect("required key not found!");
         key.decrypt(dec, tag.as_bytes()).expect("Decryption failed")
     }
 
     fn encrypt_data(&self, enc: &[u8], field_name: &str) -> Vec<u8> {
-        let tag = format!("{}-{}-{}", self.record_id.zone_identifier.as_ref().unwrap().value.as_ref().unwrap().name(), self.record_id.value.as_ref().unwrap().name(), field_name);
+        let tag = self.tag(field_name);
 
         self.keys.first().expect("PCS keyset empty?").encrypt(enc, tag.as_bytes()).expect("Encryption failed")
     }
@@ -700,7 +726,7 @@ impl PCSShareProtection {
     pub fn get_private_key(&self, keychain: &KeychainClientState, service: &PCSService<'_>) -> Result<PCSPrivateKey, PushError> {
         let keys = self.keyset.keyset.iter().map(|k| Value::String(base64_encode(&k.decryption_key.pub_key))).collect::<Vec<_>>();
         
-        let item = keychain.items[service.zone].keys.values().find(|x| matches!(x.get("acct"), Some(x) if keys.contains(x)))
+        let item = keychain.items.get(service.zone).and_then(|z| z.keys.values().find(|x| matches!(x.get("acct"), Some(x) if keys.contains(x))))
             .ok_or(PushError::ShareKeyNotFound(encode_hex(&self.decode_key_public()?)))?;
         Ok(PCSPrivateKey::from_dict(item, keychain))
     }
@@ -929,7 +955,7 @@ impl PCSShareProtection {
             let search_ref = key.borrow().compress();
             let other = self.keyset.keyset.iter().find(|key| &*key.decryption_key.pub_key == &search_ref[..]);
             other.map(|other| (key.borrow(), other))
-        }).expect("Could not find decode key!!");
+        }).ok_or(PushError::PCSRecordKeyMissing)?;
         let rm_master_key = PCSKey::new(key, &share_key.ciphertext)?;
         info!("MAster key {}", encode_hex(&rm_master_key.0));
 
