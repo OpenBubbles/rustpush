@@ -19,6 +19,7 @@ pub use util::KeyedArchive;
 
 pub use icloud::cloudkit;
 pub use icloud::keychain;
+pub use icloud::kvs;
 pub use icloud::mmcs;
 pub use icloud::pcs;
 
