@@ -151,7 +151,7 @@ pub fn pcs_keys_for_record(record: &Record, keys: &PCSZoneConfig) -> Result<PCSE
     let record_id = record.record_identifier.clone().expect("No Record iden?");
     let Some(protection) = &record.protection_info else {
         let Some(pcskey) = &record.pcs_key else { panic!("No PCS Key??") };
-        if !keys.default_record_keys.iter().any(|i| i.key_id().ok().map(|id| pcskey == &id[..pcskey.len()]).unwrap_or(false)) {
+        if !keys.default_record_keys.iter().any(|i| i.key_id().ok().map(|id| id.starts_with(pcskey)).unwrap_or(false)) {
             return Err(PushError::PCSRecordKeyMissing);
         }
         
@@ -765,6 +765,15 @@ pub fn should_reset(error: Option<&PushError>) -> bool {
         }), .. })) if *errortype == cloudkit_proto::response_operation::result::error::client::Code::FullResetNeeded as i32)
 }
 
+pub fn is_zone_missing(error: &PushError) -> bool {
+    matches!(error, PushError::CloudKitError(cloudkit_proto::response_operation::Result { error: Some(cloudkit_proto::response_operation::result::Error {
+            client_error: Some(cloudkit_proto::response_operation::result::error::Client {
+                r#type: Some(48 | 59), // zone not found or user deleted data
+            }),
+            ..
+        }), .. }))
+}
+
 pub struct FunctionInvokeOperation(pub cloudkit_proto::FunctionInvokeRequest);
 impl CloudKitOp for FunctionInvokeOperation {
     type Response = Vec<u8>;
@@ -1363,7 +1372,7 @@ pub struct PCSZoneConfig {
 impl PCSZoneConfig {
     fn decode_record_protection(&self, protection: &ProtectionInfo) -> Result<Vec<PCSKey>, PushError> {
         let record_protection = PCSShareProtection::from_protection_info(protection);
-        let (key, _record_keys) = record_protection.decode(&self.zone_keys, None::<&CompactECKey<Public>>).unwrap();
+        let (key, _record_keys) = record_protection.decode(&self.zone_keys, None::<&CompactECKey<Public>>)?;
 
         Ok(key)
     }
@@ -1438,7 +1447,16 @@ impl<'t, T: AnisetteProvider> CloudKitOpenContainer<'t, T> {
         self.get_zone_encryption_config_sev(&[(zone_id.clone(), share)], client, pcs_service, true).await?.remove(0)
     }
 
+    /// Like [`Self::get_zone_encryption_config`], but never creates anything. A missing zone is an error, see [`is_zone_missing`].
+    pub async fn get_existing_zone_encryption_config(&self, zone_id: &cloudkit_proto::RecordZoneIdentifier, client: &KeychainClient<T>, pcs_service: &PCSService<'_>) -> Result<PCSZoneConfig, PushError> {
+        self.get_zone_encryption_config_inner(&[(zone_id.clone(), None)], client, pcs_service, true, false).await?.remove(0)
+    }
+
     pub async fn get_zone_encryption_config_sev(&self, zone_ids: &[(cloudkit_proto::RecordZoneIdentifier, Option<ShareInfo>)], client: &KeychainClient<T>, pcs_service: &PCSService<'_>, sync_keychain: bool) -> Result<Vec<Result<PCSZoneConfig, PushError>>, PushError> {
+        self.get_zone_encryption_config_inner(zone_ids, client, pcs_service, sync_keychain, true).await
+    }
+
+    async fn get_zone_encryption_config_inner(&self, zone_ids: &[(cloudkit_proto::RecordZoneIdentifier, Option<ShareInfo>)], client: &KeychainClient<T>, pcs_service: &PCSService<'_>, sync_keychain: bool, create_missing: bool) -> Result<Vec<Result<PCSZoneConfig, PushError>>, PushError> {
         // This holds the container keys lock while sync_keychain may take the Keychain state lock. The PasswordManager state lock, when held by the caller, comes before both.
         let mut cached_keys = self.keys.lock().await;
         let mut get_needed = zone_ids.iter().filter(|(zone_id, share)| {
@@ -1465,15 +1483,7 @@ impl<'t, T: AnisetteProvider> CloudKitOpenContainer<'t, T> {
                 }
                 result_zones.push(match result {
                     Ok(data) => data.target_zone.unwrap(),
-                    Err(PushError::CloudKitError(cloudkit_proto::response_operation::Result { 
-                        error: Some(cloudkit_proto::response_operation::result::Error {
-                            client_error: Some(cloudkit_proto::response_operation::result::error::Client {
-                                r#type: Some(48 | 59), // zone not found or user deleted data
-                            }),
-                            ..
-                        }),
-                        ..
-                    })) => {
+                    Err(err) if create_missing && is_zone_missing(&err) => {
                         let zone_name = zone_id.value.as_ref().unwrap().name().to_string();
                         let service = PCSPrivateKey::get_service_key(client, pcs_service, self.client.config.as_ref()).await?;
                         
@@ -1506,13 +1516,15 @@ impl<'t, T: AnisetteProvider> CloudKitOpenContainer<'t, T> {
                 let zone_name = zone_id.value.as_ref().unwrap().name().to_string();
                 let zone_protection = PCSShareProtection::from_protection_info(zone.protection_info.as_ref().unwrap());
 
-                let service = PCSPrivateKey::get_service_key(client, pcs_service, self.client.config.as_ref()).await?;
+                let service = if create_missing {
+                    Some(PCSPrivateKey::get_service_key(client, pcs_service, self.client.config.as_ref()).await?)
+                } else { None };
                 
                 let data = client.state.read().await;
                 let decrypt = (|| -> Result<_, PushError> {
                     let (parent_keys, keys) = if self.database_type == Database::SharedDb {
                         let raw = share_info.expect("No share info provided??");
-                        let my_participant = self.get_my_participant(&service, &raw);
+                        let my_participant = self.get_my_participant(service.as_ref().expect("No service key for share?"), &raw);
                         if my_participant.state() == 3 {
                             return Err(PushError::RemovedFromShare)
                         }
@@ -1549,7 +1561,7 @@ impl<'t, T: AnisetteProvider> CloudKitOpenContainer<'t, T> {
 
                     if let Some(record_protection_info) = &zone.record_protection_info {
                         let record_protection = PCSShareProtection::from_protection_info(record_protection_info);
-                        let (key, _record_keys) = record_protection.decode(&keys.zone_keys, None::<&CompactECKey<Public>>).unwrap();
+                        let (key, _record_keys) = record_protection.decode(&keys.zone_keys, None::<&CompactECKey<Public>>)?;
                         keys.record_roll_count = record_protection.get_roll_count();
                         keys.default_record_keys = key;
                     }

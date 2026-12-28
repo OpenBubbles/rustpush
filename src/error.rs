@@ -230,6 +230,8 @@ pub enum PushError {
     QrH3ConnectError(#[from] ConnectionError),
     #[error("QR H3 Stream error {0}!")]
     QrStreamError(#[from] StreamError),
+    #[error("Key-value store entry {0} can't be read!")]
+    KvsUnreadable(String),
     #[error("RTC Error {0}!")]
     RtcError(#[from] rtc_shared::error::Error),
 }
