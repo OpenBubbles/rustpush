@@ -1941,7 +1941,7 @@ impl<P: AnisetteProvider> FindMyFriendsClient<P> {
                 "productType": meta.hardware_version,
                 "selectedFriend": self.selected_friend,
                 "regionCode": "US",
-                "signedInAs": "tag3@copper.jjtech.dev",
+                "signedInAs": self.token_provider.get_gsa_email().await,
                 "timezone": "EST, -18000",
                 "unlockState": 0,
             })
