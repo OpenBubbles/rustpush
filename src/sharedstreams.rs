@@ -249,7 +249,8 @@ impl<P: AnisetteProvider> SharedStreamClient<P> {
         // Copy the location and dsid so this read lock is released before get_headers and the HTTP request.
         let (location, dsid) = {
             let state = self.state.read().await;
-            let location = state.albums.iter().find(|a| a.albumguid == album).unwrap().albumlocation.clone().expect("Not a confirmed location?");
+            let location = state.albums.iter().find(|a| a.albumguid == album)
+                .and_then(|a| a.albumlocation.clone()).ok_or(PushError::AlbumNotFound)?; // invites have no location until accepted
             (location, state.dsid.clone())
         };
 
