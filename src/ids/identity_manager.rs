@@ -1164,7 +1164,7 @@ impl InnerSendJob {
         let mut messages = self.conn.subscribe().await;
 
         let msg_id = new_aps_id();
-        let uuid = Uuid::from_str(&message.id).unwrap().as_bytes().to_vec();
+        let uuid = Uuid::from_str(&message.id).map_err(|_| PushError::BadMsg)?.as_bytes().to_vec();
         let is_relay_message = message.relay.is_some();
         let apns_topic = if is_relay_message {
             "com.apple.private.alloy.quickrelay"
