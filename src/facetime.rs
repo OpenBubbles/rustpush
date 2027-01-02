@@ -1475,6 +1475,9 @@ impl FTClient {
     pub async fn handle(&self, msg: APSMessage) -> Result<Option<FTMessage>, PushError> {
         let APSMessage::Notification { id: _, topic, token: _, payload, channel: _ } = &msg else { return Ok(None) };
         if topic == &sha1("com.apple.private.alloy.quickrelay".as_bytes()) {
+            // Find My appears to use this topic too; its pushes carry no allocations
+            if payload.as_dictionary().is_some_and(|p| !p.contains_key("qal")) { return Ok(None) }
+
             let allocate_response = match plist::from_value::<QuickRelayAllocationsResponse>(payload) {
                 Ok(e) => e,
                 Err(e) => {
